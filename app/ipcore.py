@@ -3,12 +3,19 @@
 校验不能逐地址穷举：本模块把每条保通要求的目的网段，按所有路由表中出现过的
 前缀边界切分成有限个“路由等价类”（canonical 前缀）。同一等价类内任意地址的
 最长前缀匹配结果在每台设备上都相同，因此每个等价类只抽一个代表地址验证即可。
+
+性能要点：最长前缀匹配用「长度索引 + 前缀字典」实现（只探表中实际出现的
+前缀长度），等价类分解用前缀边界 trie 实现（只沿真实边界路径下钻），避免在
+大表上做逐条扫描或反复构造前缀列表。
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
 Prefix = tuple[int, int]  # (network_addr_int, prefix_length)
+
+# _MASKS[length] = 保留高 length 位的掩码（length=0 时为 0）
+_MASKS = [((1 << length) - 1) << (32 - length) if length else 0 for length in range(33)]
 
 
 class PrefixError(ValueError):
@@ -34,10 +41,7 @@ def parse_prefix(text: str) -> Prefix:
             raise ValueError
     except ValueError:
         raise PrefixError(f"非法网段: {text!r}")
-    if length == 0:
-        net = 0
-    else:
-        net = addr & (0xFFFFFFFF << (32 - length)) & 0xFFFFFFFF
+    net = addr & _MASKS[length]
     if net != addr:
         raise PrefixError(f"网段 {text!r} 主机位非零，是否应为 {ip_str(net)}/{length}?")
     return net, length
@@ -51,51 +55,119 @@ def prefix_str(p: Prefix) -> str:
     return f"{ip_str(p[0])}/{p[1]}"
 
 
-def contains(outer: Prefix, inner: Prefix) -> bool:
-    """outer 是否包含 inner（含相等）。"""
-    on, ol = outer
-    inn, il = inner
-    if il < ol:
-        return False
-    if ol == 0:
-        return True
-    return (inn >> (32 - ol)) == (on >> (32 - ol))
+class TableIndex:
+    """单张路由表的 LPM 索引：按前缀长度分桶，只查表中实际存在的长度。
+
+    每条路由是独立的前缀条目；同长度不可能有两个都匹配的前缀，因为匹配同长度
+    前缀必然完全相同。因此按长度从长到短第一次命中就是 LPM 结果。桶数量不超过
+    表中出现的不同前缀长度（≤ 33），而不是固定的 33 次探针。
+    """
+
+    __slots__ = ("buckets",)
+
+    def __init__(self, table: dict[Prefix, str]):
+        buckets: dict[int, dict[int, str]] = {}
+        for (net, length), nh in table.items():
+            by_net = buckets.get(length)
+            if by_net is None:
+                by_net = buckets[length] = {}
+            by_net[net] = nh
+        self.buckets = sorted(buckets.items(), reverse=True)
+
+    def lpm(self, addr: int) -> tuple[Prefix | None, str | None]:
+        for length, by_net in self.buckets:
+            net = addr & _MASKS[length]
+            nh = by_net.get(net)
+            if nh is not None:
+                return (net, length), nh
+        return None, None
 
 
-def _children(p: Prefix) -> tuple[Prefix, Prefix]:
-    net, length = p
-    bit = 1 << (31 - length)
-    return (net, length + 1), (net | bit, length + 1)
+def lpm_in_table(table: dict[Prefix, str], addr: int) -> tuple[Prefix | None, str | None]:
+    """在单个路由表中做最长前缀匹配（一次性入口，内部构临时索引）。"""
+    return TableIndex(table).lpm(addr) if table else (None, None)
+
+
+# ---------------------------------------------------------------------------
+# 等价类分解
+# ---------------------------------------------------------------------------
+
+class _BoundaryNode:
+    """边界前缀 trie 节点。
+
+    child[bit] 指向下一位；is_prefix 标记本节点恰好是一个边界前缀；
+    subcount 记录“包含本节点前缀的边界前缀条数”（含本节点自身），
+    因此 subcount - is_prefix 就是本节点内严格更深的边界数量。
+    """
+
+    __slots__ = ("child", "is_prefix", "subcount")
+
+    def __init__(self) -> None:
+        self.child: list[_BoundaryNode | None] = [None, None]
+        self.is_prefix = False
+        self.subcount = 0
+
+
+def build_boundary_trie(boundary: set[Prefix] | list[Prefix]) -> _BoundaryNode:
+    root = _BoundaryNode()
+    for net, length in boundary:
+        node = root
+        node.subcount += 1
+        for depth in range(length):
+            bit = (net >> (31 - depth)) & 1
+            nxt = node.child[bit]
+            if nxt is None:
+                nxt = _BoundaryNode()
+                node.child[bit] = nxt
+            node = nxt
+            node.subcount += 1
+        node.is_prefix = True
+    return root
+
+
+def decompose_with_trie(prefix: Prefix, root: _BoundaryNode) -> list[Prefix]:
+    """用已构建的边界 trie 把 prefix 切成路由等价类。"""
+    net, length = prefix
+    node: _BoundaryNode | None = root
+    for depth in range(length):
+        node = node.child[(net >> (31 - depth)) & 1]
+        if node is None:
+            # 该网段路径上没有任何边界前缀，整段等价
+            return [prefix]
+
+    own = 1 if node.is_prefix else 0
+    if node.subcount == own or length == 32:
+        # 只有更长（严格更深）的边界才需要继续切分
+        return [prefix]
+
+    out: list[Prefix] = []
+
+    def rec(p: Prefix, q: _BoundaryNode | None) -> None:
+        if q is None or p[1] == 32 or q.subcount == (1 if q.is_prefix else 0):
+            out.append(p)
+            return
+        depth = p[1]
+        bit = 1 << (31 - depth)
+        rec((p[0], depth + 1), q.child[0])
+        rec((p[0] | bit, depth + 1), q.child[1])
+
+    rec(prefix, node)
+    return out
 
 
 def decompose(prefix: Prefix, boundary: set[Prefix]) -> list[Prefix]:
     """把 prefix 按 boundary 中的前缀边界切成路由等价类。
 
-    切分结果两两不相交、并集恰为 prefix；每个结果前缀要么自身在 boundary 中，
-    要么内部不含任何 boundary 前缀——后者内部 LPM 结果恒定，整段等价。
+    切分结果两两不相交、并集恰为 prefix；每个结果前缀要么自身是边界前缀且
+    内部没有更长的边界，要么内部不含任何 boundary 前缀——后者内部 LPM 结果
+    恒定，整段等价。
     """
-    if prefix[1] == 32:
-        return [prefix]
+    return decompose_with_trie(prefix, build_boundary_trie(boundary))
 
-    inside = [t for t in boundary if contains(prefix, t)]
-    if not inside:
-        return [prefix]
 
-    out: list[Prefix] = []
-
-    def rec(p: Prefix) -> None:
-        # p 自身可能就是边界前缀，但若内部还有更深的边界前缀，仍须继续切分
-        deeper = [t for t in inside if t != p and contains(p, t)]
-        if not deeper or p[1] == 32:
-            out.append(p)
-            return
-        left, right = _children(p)
-        rec(left)
-        rec(right)
-
-    rec(prefix)
-    return out
-
+# ---------------------------------------------------------------------------
+# 路由视图与逐跳仿真
+# ---------------------------------------------------------------------------
 
 class RouteTableView:
     """某一换表状态下全网的路由视图。"""
@@ -108,21 +180,13 @@ class RouteTableView:
         self.effective = effective
         self.topology = topology
         self.nodes = set(effective)
+        self._indexes = {node: TableIndex(table) for node, table in effective.items()}
 
     def lpm(self, node: str, addr: int) -> tuple[Prefix | None, str | None]:
-        table = self.effective.get(node)
-        if table is None:
+        index = self._indexes.get(node)
+        if index is None:
             return None, None
-        best: Prefix | None = None
-        for p in table:
-            net, length = p
-            if (length == 0 or (addr >> (32 - length)) == (net >> (32 - length))) and (
-                best is None or length > best[1]
-            ):
-                best = p
-        if best is None:
-            return None, None
-        return best, table[best]
+        return index.lpm(addr)
 
 
 @dataclass
